@@ -1,0 +1,170 @@
+{
+  "name": "AI Student Assignment Checker",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "assignment-submit",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "node_webhook",
+      "name": "Webhook — Receive Submission",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300],
+      "webhookId": "assignment-submit"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Extract and clean Google Form submission data\nconst body = $input.first().json.body || $input.first().json;\n\n// Google Forms sends data as: entry.XXXXXXXX\n// Map field names — update these IDs to match your Google Form\nconst studentName  = body['entry.1001'] || body.studentName  || 'Unknown Student';\nconst studentEmail = body['entry.1002'] || body.studentEmail || '';\nconst studentId    = body['entry.1003'] || body.studentId    || 'N/A';\nconst courseName   = body['entry.1004'] || body.courseName   || 'General';\nconst assignTitle  = body['entry.1005'] || body.assignTitle  || 'Assignment';\nconst assignText   = body['entry.1006'] || body.assignText   || '';\nconst rubric       = body['entry.1007'] || body.rubric       || '';\nconst maxMarks     = parseInt(body['entry.1008'] || body.maxMarks || '100');\n\nif (!assignText || assignText.length < 10) {\n  throw new Error('Assignment text is empty or too short');\n}\n\nreturn [{\n  json: {\n    studentName,\n    studentEmail,\n    studentId,\n    courseName,\n    assignTitle,\n    assignText,\n    rubric,\n    maxMarks,\n    submittedAt: new Date().toISOString(),\n    wordCount: assignText.split(' ').filter(w => w.length > 0).length\n  }\n}];"
+      },
+      "id": "node_extract",
+      "name": "Extract Form Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "bodyParameters": {
+          "parameters": []
+        },
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"llama-3.3-70b-versatile\",\n  \"max_tokens\": 1500,\n  \"temperature\": 0.3,\n  \"messages\": [\n    {\n      \"role\": \"system\",\n      \"content\": \"You are an expert academic grader and professor's assistant. Grade student assignments fairly, constructively, and in detail. Always return ONLY valid JSON — no markdown, no explanation outside the JSON.\"\n    },\n    {\n      \"role\": \"user\",\n      \"content\": \"Grade this student assignment.\\n\\nStudent: {{ $json.studentName }}\\nCourse: {{ $json.courseName }}\\nAssignment: {{ $json.assignTitle }}\\nMax Marks: {{ $json.maxMarks }}\\nWord Count: {{ $json.wordCount }}\\nRubric/Requirements: {{ $json.rubric || 'Standard academic criteria: clarity, accuracy, depth, structure, examples' }}\\n\\nASSIGNMENT TEXT:\\n{{ $json.assignText }}\\n\\nReturn ONLY this JSON:\\n{\\n  \\\"score\\\": 85,\\n  \\\"grade\\\": \\\"B+\\\",\\n  \\\"percentage\\\": 85,\\n  \\\"summary\\\": \\\"2-3 sentence overall assessment\\\",\\n  \\\"strengths\\\": [\\\"strength 1\\\", \\\"strength 2\\\", \\\"strength 3\\\"],\\n  \\\"improvements\\\": [\\\"improvement 1\\\", \\\"improvement 2\\\", \\\"improvement 3\\\"],\\n  \\\"detailed_feedback\\\": \\\"paragraph of detailed constructive feedback\\\",\\n  \\\"criteria\\\": {\\n    \\\"content_accuracy\\\": {\\\"score\\\": 20, \\\"max\\\": 25, \\\"comment\\\": \\\"...\\\"},\\n    \\\"clarity_structure\\\": {\\\"score\\\": 18, \\\"max\\\": 25, \\\"comment\\\": \\\"...\\\"},\\n    \\\"depth_analysis\\\": {\\\"score\\\": 22, \\\"max\\\": 25, \\\"comment\\\": \\\"...\\\"},\\n    \\\"examples_evidence\\\": {\\\"score\\\": 25, \\\"max\\\": 25, \\\"comment\\\": \\\"...\\\"}\\n  },\\n  \\\"plagiarism_flag\\\": false,\\n  \\\"word_count_adequate\\\": true,\\n  \\\"recommendation\\\": \\\"Pass|Fail|Distinction\\\"\\n}\"\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "node_groq",
+      "name": "Groq AI — Grade Assignment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [680, 300],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "groq_cred",
+          "name": "Groq API Key"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Groq response and build structured result\nconst groqResponse = $input.first().json;\nconst formData = $('Extract Form Data').first().json;\n\n// Extract AI response content\nconst content = groqResponse.choices[0].message.content;\n\n// Parse JSON from AI\nlet grading;\ntry {\n  const clean = content.replace(/```json/g,'').replace(/```/g,'').trim();\n  const s = clean.indexOf('{');\n  const e = clean.lastIndexOf('}') + 1;\n  grading = JSON.parse(clean.slice(s, e));\n} catch(err) {\n  grading = {\n    score: 0,\n    grade: 'N/A',\n    percentage: 0,\n    summary: 'Could not parse AI response. Please review manually.',\n    strengths: [],\n    improvements: [],\n    detailed_feedback: content,\n    recommendation: 'Review'\n  };\n}\n\n// Grade letter mapping\nconst getGradeLetter = (pct) => {\n  if (pct >= 90) return 'A+';\n  if (pct >= 85) return 'A';\n  if (pct >= 80) return 'A-';\n  if (pct >= 75) return 'B+';\n  if (pct >= 70) return 'B';\n  if (pct >= 65) return 'B-';\n  if (pct >= 60) return 'C+';\n  if (pct >= 55) return 'C';\n  if (pct >= 50) return 'D';\n  return 'F';\n};\n\nconst score = grading.score || 0;\nconst maxMarks = formData.maxMarks || 100;\nconst percentage = Math.round((score / maxMarks) * 100);\nconst grade = getGradeLetter(percentage);\n\nreturn [{\n  json: {\n    ...formData,\n    grading: {\n      ...grading,\n      score,\n      percentage,\n      grade,\n      maxMarks\n    },\n    gradedAt: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "node_parse",
+      "name": "Parse & Structure Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "fromEmail": "assignments@yourdomain.com",
+        "toEmail": "={{ $json.studentEmail }}",
+        "subject": "={{ '📝 Assignment Result: ' + $json.assignTitle + ' | ' + $json.grading.grade + ' (' + $json.grading.percentage + '%)' }}",
+        "emailType": "html",
+        "message": "=<!DOCTYPE html>\n<html>\n<head>\n<style>\n  body { font-family: Arial, sans-serif; background: #f5f5f5; margin: 0; padding: 20px; }\n  .container { max-width: 650px; margin: 0 auto; background: white; border-radius: 12px; overflow: hidden; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }\n  .header { background: linear-gradient(135deg, #1a237e, #283593); color: white; padding: 30px; text-align: center; }\n  .header h1 { margin: 0; font-size: 24px; }\n  .header p { margin: 8px 0 0 0; opacity: 0.85; font-size: 14px; }\n  .score-box { background: {{ $json.grading.percentage >= 80 ? '#e8f5e9' : $json.grading.percentage >= 60 ? '#fff8e1' : '#ffebee' }}; border: 2px solid {{ $json.grading.percentage >= 80 ? '#4caf50' : $json.grading.percentage >= 60 ? '#ff9800' : '#f44336' }}; border-radius: 10px; padding: 20px; margin: 20px; text-align: center; }\n  .score-number { font-size: 52px; font-weight: bold; color: {{ $json.grading.percentage >= 80 ? '#2e7d32' : $json.grading.percentage >= 60 ? '#e65100' : '#c62828' }}; }\n  .grade-badge { display: inline-block; background: #1a237e; color: white; padding: 6px 20px; border-radius: 20px; font-size: 20px; font-weight: bold; margin-top: 8px; }\n  .section { padding: 0 20px 20px 20px; }\n  .section h3 { color: #1a237e; border-bottom: 2px solid #e8eaf6; padding-bottom: 8px; }\n  .tag { display: inline-block; padding: 4px 12px; border-radius: 12px; font-size: 12px; margin: 3px; }\n  .strength { background: #e8f5e9; color: #2e7d32; }\n  .improvement { background: #fff3e0; color: #e65100; }\n  .criteria-row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #f0f0f0; font-size: 14px; }\n  .footer { background: #f5f5f5; padding: 16px 20px; text-align: center; font-size: 12px; color: #666; }\n  .info-row { display: flex; justify-content: space-between; background: #f8f9fa; padding: 12px 20px; font-size: 13px; }\n</style>\n</head>\n<body>\n<div class='container'>\n  <div class='header'>\n    <h1>📝 Assignment Result</h1>\n    <p>{{ $json.courseName }} — {{ $json.assignTitle }}</p>\n  </div>\n\n  <div class='info-row'>\n    <span><b>Student:</b> {{ $json.studentName }}</span>\n    <span><b>ID:</b> {{ $json.studentId }}</span>\n    <span><b>Words:</b> {{ $json.wordCount }}</span>\n  </div>\n\n  <div class='score-box'>\n    <div class='score-number'>{{ $json.grading.score }}/{{ $json.grading.maxMarks }}</div>\n    <div><span class='grade-badge'>{{ $json.grading.grade }}</span></div>\n    <div style='margin-top:8px;font-size:16px;color:#555'>{{ $json.grading.percentage }}% — {{ $json.grading.recommendation }}</div>\n  </div>\n\n  <div class='section'>\n    <h3>📋 Summary</h3>\n    <p style='color:#444;line-height:1.6'>{{ $json.grading.summary }}</p>\n  </div>\n\n  <div class='section'>\n    <h3>✅ Strengths</h3>\n    {{ $json.grading.strengths.map(s => `<span class='tag strength'>✓ ${s}</span>`).join('') }}\n  </div>\n\n  <div class='section'>\n    <h3>💡 Areas for Improvement</h3>\n    {{ $json.grading.improvements.map(i => `<span class='tag improvement'>→ ${i}</span>`).join('') }}\n  </div>\n\n  <div class='section'>\n    <h3>📝 Detailed Feedback</h3>\n    <p style='color:#444;line-height:1.8;background:#f8f9fa;padding:14px;border-radius:8px;border-left:4px solid #1a237e'>{{ $json.grading.detailed_feedback }}</p>\n  </div>\n\n  <div class='section'>\n    <h3>📊 Criteria Breakdown</h3>\n    {{ Object.entries($json.grading.criteria || {}).map(([k,v]) => `<div class='criteria-row'><span>${k.replace(/_/g,' ').toUpperCase()}</span><span style='color:#1a237e;font-weight:bold'>${v.score}/${v.max} — ${v.comment}</span></div>`).join('') }}\n  </div>\n\n  <div class='footer'>\n    <p>Graded by AI Assignment Checker | {{ $json.courseName }} | {{ new Date($json.gradedAt).toLocaleDateString() }}</p>\n    <p style='color:#999'>This is an AI-assisted grade. Your professor may review and adjust.</p>\n  </div>\n</div>\n</body>\n</html>",
+        "options": {}
+      },
+      "id": "node_email",
+      "name": "Send Result Email to Student",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [1120, 180]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "value": "YOUR_GOOGLE_SHEET_ID_HERE",
+          "__rl": true,
+          "mode": "id"
+        },
+        "sheetName": {
+          "value": "Submissions",
+          "__rl": true,
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Timestamp":        "={{ $json.submittedAt }}",
+            "Student Name":     "={{ $json.studentName }}",
+            "Student ID":       "={{ $json.studentId }}",
+            "Student Email":    "={{ $json.studentEmail }}",
+            "Course":           "={{ $json.courseName }}",
+            "Assignment":       "={{ $json.assignTitle }}",
+            "Word Count":       "={{ $json.wordCount }}",
+            "Score":            "={{ $json.grading.score }}",
+            "Max Marks":        "={{ $json.grading.maxMarks }}",
+            "Percentage":       "={{ $json.grading.percentage }}",
+            "Grade":            "={{ $json.grading.grade }}",
+            "Recommendation":   "={{ $json.grading.recommendation }}",
+            "Summary":          "={{ $json.grading.summary }}",
+            "Strengths":        "={{ $json.grading.strengths.join(' | ') }}",
+            "Improvements":     "={{ $json.grading.improvements.join(' | ') }}",
+            "Feedback":         "={{ $json.grading.detailed_feedback }}",
+            "Graded At":        "={{ $json.gradedAt }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "node_sheets",
+      "name": "Log to Google Sheets",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1120, 420]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"status\": \"success\",\n  \"message\": \"Assignment graded successfully\",\n  \"student\": \"{{ $('Parse & Structure Results').first().json.studentName }}\",\n  \"score\": \"{{ $('Parse & Structure Results').first().json.grading.score }}/{{ $('Parse & Structure Results').first().json.grading.maxMarks }}\",\n  \"grade\": \"{{ $('Parse & Structure Results').first().json.grading.grade }}\",\n  \"percentage\": \"{{ $('Parse & Structure Results').first().json.grading.percentage }}%\"\n}",
+        "options": {}
+      },
+      "id": "node_response",
+      "name": "Webhook Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1340, 300]
+    }
+  ],
+  "connections": {
+    "Webhook — Receive Submission": {
+      "main": [[{"node": "Extract Form Data", "type": "main", "index": 0}]]
+    },
+    "Extract Form Data": {
+      "main": [[{"node": "Groq AI — Grade Assignment", "type": "main", "index": 0}]]
+    },
+    "Groq AI — Grade Assignment": {
+      "main": [[{"node": "Parse & Structure Results", "type": "main", "index": 0}]]
+    },
+    "Parse & Structure Results": {
+      "main": [[
+        {"node": "Send Result Email to Student", "type": "main", "index": 0},
+        {"node": "Log to Google Sheets", "type": "main", "index": 0}
+      ]]
+    },
+    "Send Result Email to Student": {
+      "main": [[{"node": "Webhook Response", "type": "main", "index": 0}]]
+    },
+    "Log to Google Sheets": {
+      "main": [[{"node": "Webhook Response", "type": "main", "index": 0}]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
